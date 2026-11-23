@@ -12,7 +12,7 @@ plugins {
 }
 
 group = "com.aliucord"
-version = "2.9.6"
+version = "2.11.0"
 
 android {
     namespace = "com.aliucord"

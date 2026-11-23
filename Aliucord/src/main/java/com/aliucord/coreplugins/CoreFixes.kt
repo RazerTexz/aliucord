@@ -7,31 +7,40 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.*
-import android.view.View
-import android.view.WindowInsetsAnimation
+import android.view.*
 import android.widget.TextView
 import androidx.core.content.ContextCompat
+import androidx.fragment.app.FragmentActivity
 import androidx.fragment.app.FragmentManager
-import androidx.recyclerview.widget.LinearLayoutManager
-import androidx.recyclerview.widget.RecyclerView
+import androidx.recyclerview.widget.*
 import androidx.viewbinding.ViewBinding
 import com.aliucord.Main
 import com.aliucord.Utils
 import com.aliucord.entities.CorePlugin
 import com.aliucord.patcher.*
 import com.aliucord.rx.CancellableSubscription
+import com.aliucord.updater.ManagerBuild
+import com.aliucord.utils.*
 import com.aliucord.utils.DimenUtils.dp
-import com.aliucord.utils.ReflectUtils
+import com.aliucord.utils.RxUtils.computationBuffered
+import com.aliucord.utils.RxUtils.subscribe
+import com.aliucord.utils.RxUtils.ui
 import com.aliucord.utils.ViewUtils.findViewById
-import com.aliucord.utils.accessField
 import com.aliucord.wrappers.ChannelWrapper.Companion.id
 import com.aliucord.wrappers.embeds.MessageEmbedWrapper
+import com.aliucord.wrappers.messages.contentType
+import com.aliucord.wrappers.messages.flags
+import com.discord.api.auth.OAuthScope
 import com.discord.api.channel.Channel
+import com.discord.api.message.attachment.MessageAttachment
+import com.discord.api.message.attachment.MessageAttachmentKt
+import com.discord.api.message.attachment.MessageAttachmentType
 import com.discord.api.message.embed.EmbedField
 import com.discord.api.message.embed.EmbedType
 import com.discord.api.permission.Permission
 import com.discord.app.AppFragment
 import com.discord.databinding.*
+import com.discord.models.domain.NonceGenerator
 import com.discord.models.domain.emoji.ModelEmojiCustom
 import com.discord.models.domain.emoji.ModelEmojiUnicode
 import com.discord.models.experiments.domain.Experiment
@@ -39,6 +48,8 @@ import com.discord.models.guild.Guild
 import com.discord.rtcconnection.socket.io.Payloads.Protocol.ProtocolInfo
 import com.discord.stores.*
 import com.discord.stores.updates.ObservationDeck
+import com.discord.utilities.SnowflakeUtils
+import com.discord.utilities.channel.ChannelSelector
 import com.discord.utilities.drawable.DrawableCompat
 import com.discord.utilities.embed.EmbedResourceUtils
 import com.discord.utilities.guildautomod.AutoModUtils
@@ -47,9 +58,13 @@ import com.discord.utilities.images.MGImages
 import com.discord.utilities.lazy.memberlist.ChannelMemberList
 import com.discord.utilities.lazy.memberlist.MemberListRow
 import com.discord.utilities.permissions.PermissionUtils
+import com.discord.utilities.rest.RestAPI
+import com.discord.utilities.time.Clock
 import com.discord.utilities.time.ClockFactory
 import com.discord.utilities.time.NtpClock
+import com.discord.utilities.view.extensions.RecyclerViewExtensionsKt
 import com.discord.utilities.viewbinding.FragmentViewBindingDelegate
+import com.discord.views.OAuthPermissionViews
 import com.discord.widgets.channels.list.*
 import com.discord.widgets.chat.input.*
 import com.discord.widgets.chat.input.autocomplete.adapter.ChatInputAutocompleteAdapter
@@ -63,10 +78,12 @@ import com.discord.widgets.chat.list.actions.`WidgetChatListActions$binding$2`
 import com.discord.widgets.chat.list.adapter.*
 import com.discord.widgets.chat.list.entries.*
 import com.discord.widgets.chat.overlay.WidgetChatOverlay
-import com.discord.widgets.guilds.list.GuildListViewHolder
-import com.discord.widgets.guilds.list.`WidgetGuildsListViewModel$createDirectMessageItems$1`
+import com.discord.widgets.guilds.contextmenu.WidgetFolderContextMenu
+import com.discord.widgets.guilds.contextmenu.WidgetGuildContextMenu
+import com.discord.widgets.guilds.list.*
 import com.discord.widgets.home.WidgetHome
 import com.discord.widgets.media.WidgetMedia
+import com.discord.widgets.media.`WidgetMedia$onViewBoundOrOnResume$1`
 import com.discord.widgets.settings.profile.SettingsUserProfileViewModel
 import com.discord.widgets.settings.profile.WidgetEditUserOrGuildMemberProfile
 import com.discord.widgets.status.WidgetForumPostStatus
@@ -83,6 +100,7 @@ import rx.subjects.Subject
 import j0.l.a.i.a as BaseEmitter
 
 private const val BYPASS_SLOWMODE_PERMISSION = 1L shl 52
+private const val ATTACHMENT_SPOILER_FLAG = 1 shl 3
 
 /**
  * Contains various fixes for stock Discord that ensure "proper" behavior.
@@ -99,8 +117,7 @@ internal class CoreFixes : CorePlugin(Manifest("CoreFixes")) {
         fixStockEmojis()
         fixAutoModEmbed()
         fixKeyboardCrash()
-        fixAnimatedWebp()
-        fixAnimatedPreviews()
+        fixAnimatedContent()
         fixMemberListGroups()
         fixAppBar()
         fixStickerCrash()
@@ -117,6 +134,13 @@ internal class CoreFixes : CorePlugin(Manifest("CoreFixes")) {
         fixBioHeightLimit()
         fixUnreadForumChannels()
         fixMemoryLeak()
+        fixServerIconLongPress()
+        fixNewAttachmentSpoilers()
+        fixNewMimeTypes()
+        fixUnknownOAuthScopes()
+        fixNavigationInThreads()
+        fixNonce()
+        fixMediaSource()
     }
 
     private val WidgetChatList.binding by accessField<FragmentViewBindingDelegate<WidgetChatListBinding>?>($$"binding$delegate")
@@ -185,6 +209,67 @@ internal class CoreFixes : CorePlugin(Manifest("CoreFixes")) {
     private val GuildListViewHolder.GuildViewHolder.bindingGuild
         by accessField<WidgetGuildsListItemGuildBinding>()
 
+    @Suppress("INVISIBLE_REFERENCE")
+    private fun fixServerIconLongPress() = tryPatch("Fix server icon long press") {
+        var pressedGuild: RecyclerView.ViewHolder? = null
+        var guildHeld = false
+
+        patcher.before<ItemTouchHelper>("findAnimation", MotionEvent::class.java) { (_, event: MotionEvent) ->
+            if (mCallback !is GuildsDragAndDropCallback) return@before
+
+            guildHeld = false
+            pressedGuild = mRecyclerView.findChildViewUnder(event.x, event.y)
+                ?.let(mRecyclerView::getChildViewHolder)
+        }
+
+        patcher.before<ItemTouchHelper.Callback>(
+            "hasDragFlag", RecyclerView::class.java, RecyclerView.ViewHolder::class.java,
+        ) { (param, _: RecyclerView, guild: RecyclerView.ViewHolder) ->
+            if (guild === pressedGuild) param.result = false
+        }
+
+        patcher.before<ItemTouchHelper>(
+            "select", RecyclerView.ViewHolder::class.java, Int::class.javaPrimitiveType!!,
+        ) { (_, selected: RecyclerView.ViewHolder?, _: Int) ->
+            if (mCallback is GuildsDragAndDropCallback && selected == null) {
+                pressedGuild = null
+                guildHeld = false
+            }
+        }
+
+        patcher.before<RecyclerViewExtensionsKt?>(
+            "ignoreCurrentTouch", RecyclerView::class.java) { (param, recyclerView: RecyclerView) ->
+            val guild = pressedGuild ?: return@before
+            if (guild.itemView.parent === recyclerView) {
+                guildHeld = true
+                param.result = null
+            }
+        }
+
+        patcher.before<ItemTouchHelper>(
+            "checkSelectForSwipe",
+            Int::class.javaPrimitiveType!!,
+            MotionEvent::class.java,
+            Int::class.javaPrimitiveType!!,
+        ) { (_, action: Int, _: MotionEvent, _: Int) ->
+            val guild = pressedGuild ?: return@before
+            if (mCallback !is GuildsDragAndDropCallback || !guildHeld ||
+                action != MotionEvent.ACTION_MOVE ||
+                guild !is GuildsDragAndDropCallback.DraggableViewHolder || !guild.canDrag()) return@before
+
+            pressedGuild = null
+
+            val ctx = guild.itemView.context as FragmentActivity
+            if (guild is GuildListViewHolder.FolderViewHolder) {
+                WidgetFolderContextMenu.Companion!!.hide(ctx, false)
+            } else {
+                WidgetGuildContextMenu.Companion!!.hide(ctx, false)
+            }
+
+            startDrag(guild)
+        }
+    }
+
     private fun patchIconU(name: String, vararg paramTypes: Class<*>) {
         patcher.patch(IconUtils::class.java.getDeclaredMethod(name, *paramTypes)) {
             it.result = (it.result as? String)
@@ -193,7 +278,24 @@ internal class CoreFixes : CorePlugin(Manifest("CoreFixes")) {
         }
     }
 
-    private fun fixAnimatedWebp() = tryPatch("Fix animated webps not displaying") {
+    private fun fixAnimatedContent() = tryPatch("Fix animated webps and avifs not displaying") {
+        fun isAnimatableUrl(url: String) =
+            url.substringBeforeLast("?").run {
+                endsWith(".gif") || endsWith(".webp") || endsWith(".avif")
+            }
+
+        fun fixupMediaParams(uri: Uri, animated: Boolean = true): String {
+            val filteredQueryKeys = uri.queryParameterNames.filter { it != "animated" && it != "format" }
+
+            return uri.buildUpon()
+                .clearQuery()
+                .apply { filteredQueryKeys.forEach { appendQueryParameter(it, uri.getQueryParameter(it)) } }
+                .appendQueryParameter("animated", animated.toString())
+                .appendQueryParameter("format", "webp")
+                .build()
+                .toString()
+        }
+
         // Use webp for all icons
         // I have tested with api level 28 to ensure that static webp works correctly; it is
         // still unclear why they specifically blacklisted api 28 and 29 from using static webp
@@ -224,7 +326,7 @@ internal class CoreFixes : CorePlugin(Manifest("CoreFixes")) {
 
             val size = IconUtils.getMediaProxySize(bindingGuild.d.layoutParams.height)
             val url = IconUtils.getForGuild(guild, null, animated) + "&size=${size}"
-            MGImages.`setImage$default`(bindingGuild.d, url, size, size, false, null, null, 112, null);
+            MGImages.`setImage$default`(bindingGuild.d, url, size, size, false, null, null, 112, null)
         }
 
         // Support webp emojis by forcing every emoji to be webp
@@ -235,36 +337,30 @@ internal class CoreFixes : CorePlugin(Manifest("CoreFixes")) {
             "https://cdn.discordapp.com/emojis/$id.webp?size=$size&animated=$animated"
         }
 
-        // Animate webp properly in fullscreen media view
+        // Animate webp & avif properly in fullscreen media view
         patcher.before<WidgetMedia>(
             "getFormattedUrl",
             Context::class.java, Uri::class.java,
         ) { (param, _: Context, uri: Uri) ->
-            if (uri.path?.endsWith(".webp") != true) return@before
-
-            param.result = uri
-                .buildUpon()
-                .appendQueryParameter("animated", "true")
-                .toString()
+            if (!isAnimatableUrl(uri.toString())) return@before
+            param.result = fixupMediaParams(uri)
         }
 
-        // Mark webp images in (inline) embeds as animated
-        // This exists solely to make reduced motion have an effect on animated webps
-        // A caveat is that static webps will also display as "GIF" under such conditions; a proper
+        // Mark webp & avif images in (inline) embeds as animated
+        // This exists solely to make reduced motion have an effect on animated media
+        // A caveat is that static media will also display as "GIF" under such conditions; a proper
         // fix would be to check embed.image.flags shr 5 and 1 == 1 to determine if it is animated,
         // but that would be far too complicated for this edge case
         patcher.before<EmbedResourceUtils>(
             "isAnimated",
             EmbedType::class.java, String::class.java,
         ) { (param, _: EmbedType, url: String?) ->
-            if (url?.contains(".webp") == true) {
+            if (url?.let { isAnimatableUrl(it) } == true) {
                 param.result = true
             }
         }
-    }
 
-    // This patch serves two purposes: fixing broken gif previews, and enabling support for animated webp
-    private fun fixAnimatedPreviews() = tryPatch("Fix animated previews") {
+        // Allow previews to animate when possible
         patcher.after<EmbedResourceUtils>(
             "getPreviewUrls",
             String::class.java, Int::class.java, Int::class.java, Boolean::class.java,
@@ -274,18 +370,10 @@ internal class CoreFixes : CorePlugin(Manifest("CoreFixes")) {
 
             @SuppressLint("UseKtx")
             val uri = Uri.parse(urls[0].replace("&?", "&"))
-                ?.takeIf { (it.path?.endsWith(".gif") == true && animated) || it.path?.endsWith(".webp") == true }
+                ?.takeIf { isAnimatableUrl(it.toString()) }
                 ?: return@after
 
-            val filteredQueryKeys = uri.queryParameterNames.filter { it != "format" && it != "animated" }
-
-            val newUri = uri.buildUpon()
-                .clearQuery()
-                .apply { filteredQueryKeys.forEach { appendQueryParameter(it, uri.getQueryParameter(it)) } }
-                .appendQueryParameter("animated", animated.toString())
-                .build()
-
-            urls[0] = newUri.toString()
+            urls[0] = fixupMediaParams(uri, animated)
             params.result = urls
         }
     }
@@ -398,12 +486,38 @@ internal class CoreFixes : CorePlugin(Manifest("CoreFixes")) {
         patcher.after<WidgetChatListAdapterItemThreadDraftForm>("onConfigure", Int::class.javaPrimitiveType!!, ChatListEntry::class.java) {
             itemView.findViewById<TextView>("private_thread_toggle_badge").visibility = View.GONE
         }
+
         // Fix create thread experiment
         patcher.instead<CreateThreadsFeatureFlag.Companion>("computeIsEnabled",
             Experiment::class.java,
             Experiment::class.java,
             Guild::class.java
         ) { true }
+
+        // Fix archived thread jumping
+        patcher.before<`StoreMessagesLoader$jumpToMessage$6`<*, *>>(
+            "call",
+            Boolean::class.javaObjectType,
+        ) { param ->
+            // archived threads are not fetched by default so try to manually fetch them - Canny
+            val isArchived = StoreStream.Companion!!.channels.findChannelById(`$channelId`) == null
+            if (!isArchived) return@before
+
+            val apiObservable = RestAPI.Companion!!
+                .api.getChannel(`$channelId`)
+                .computationBuffered().ui()
+            // add fetched thread to stores for caching - Canny
+            val apiSubscriber = RxUtils.createActionSubscriber<Channel>(
+                onNext = { channel ->
+                    val channelSelector = ChannelSelector.Companion!!.instance
+                    channelSelector.dispatcher.schedule {
+                        channelSelector.stream.handleThreadCreateOrUpdate(channel)
+                    }
+                },
+                onError = logger::error
+            )
+            param.result = apiObservable.apply { subscribe(apiSubscriber) }
+        }
     }
 
     private fun fixThreadsIcon() = tryPatch("Fix threads icon alignment in channel context menu") {
@@ -515,7 +629,8 @@ internal class CoreFixes : CorePlugin(Manifest("CoreFixes")) {
     }
 
     private fun fixUnreadForumChannels() = tryPatch("Fix unread forum channels") {
-        patcher.before<StoreReadStates>("computeUnreadIds",
+        patcher.before<StoreReadStates>(
+            "computeUnreadIds",
             Map::class.java,
             Map::class.java,
             Map::class.java,
@@ -648,6 +763,100 @@ internal class CoreFixes : CorePlugin(Manifest("CoreFixes")) {
         }
     }
 
+    private fun fixNewAttachmentSpoilers() = tryPatch("Fix new attachment spoilers") {
+        if (!ManagerBuild.hasPatches("1.5.0")) {
+            logger.warn("Base app outdated, cannot patch attachment spoilers")
+            return@tryPatch
+        }
+
+        // Use new attachment spoiler flag in addition to the SPOILER_ filename prefix
+        patcher.after<MessageAttachment>("h") {
+            val isSpoiler = it.result as Boolean
+            if (isSpoiler) return@after
+
+            it.result = ((this.flags ?: 0) and ATTACHMENT_SPOILER_FLAG) != 0
+        }
+    }
+
+    private fun fixNewMimeTypes() = tryPatch("Use mime type if possible for type detection") {
+        // Use new contentType field if possible for type detection
+        // MessageAttachment.getType()
+        patcher.before<MessageAttachment>("e") { param ->
+            contentType?.let { type ->
+                param.result = when (type.substringBefore('/')) {
+                    "image" -> MessageAttachmentType.IMAGE
+                    "video" -> MessageAttachmentType.VIDEO
+                    else -> MessageAttachmentType.FILE
+                }
+            }
+        }
+
+        // Otherwise fallback to extension detection, in which case we add a few extra image extensions here
+        patcher.instead<MessageAttachmentKt?>("a") { listOf(
+            ".jpeg", ".jpg", ".gif", ".png", ".bmp", ".webp",
+            ".avif", ".jfif",
+        ) }
+    }
+
+    private fun fixUnknownOAuthScopes() = tryPatch("Fix unknown OAuth scopes") {
+        patcher.before<OAuthPermissionViews?>(
+            "a",
+            TextView::class.java,
+            OAuthScope::class.java,
+        ) { (param, view: TextView, scope: OAuthScope) ->
+            if (scope !is OAuthScope.Invalid) return@before
+            view.text = scope.b()  // rawValue
+            param.result = null
+        }
+    }
+
+    private fun fixNavigationInThreads() = tryPatch("Force enables navigation in threads") {
+        patcher.instead<WidgetChatListAdapterEventsHandler>(
+            "onThreadClicked",
+            Channel::class.java
+        ) { (_, channel: Channel) ->
+            ChannelSelector.getInstance().selectChannel(channel, null, null)
+        }
+    }
+
+
+    private var previousNonce: Long
+        get() = NonceGenerator.`access$getPreviousNonce$cp`()
+        set(value) = NonceGenerator.`access$setPreviousNonce$cp`(value)
+
+    private fun fixNonce() = tryPatch("Fixes incorrect date in nonce generator") {
+        patcher.instead<NonceGenerator.Companion>("computeNonce",
+            Clock::class.java
+        ) {
+            var currentTime = System.currentTimeMillis() - SnowflakeUtils.DISCORD_EPOCH shl 22
+            if (currentTime <= previousNonce) currentTime = previousNonce + 1
+            previousNonce = currentTime
+            return@instead currentTime
+        }
+    }
+
+    private fun fixMediaSource() = tryPatch("Replaces proxy URL's in media view with CDN versions of it") {
+        patcher.before<`WidgetMedia$onViewBoundOrOnResume$1`<*, *>>(
+            WidgetMedia::class.java,
+            Uri::class.java,
+            Uri::class.java,
+            String::class.javaObjectType,
+            String::class.javaObjectType
+        ) { param ->
+            // Using download uri for both source uri and download uri is preferable
+            // because only download uri contains the required timestamp and signature queries - Canny
+            val uri = param.args[2] as Uri
+            if (uri.authority != "media.discordapp.net") return@before
+            val filteredQueryKeys = uri.queryParameterNames.filter { it != "format" && it != "width" && it != "height" && it != "quality" && it != "size" }
+            val newUri = uri.buildUpon()
+                .authority("cdn.discordapp.com")
+                .clearQuery()
+                .apply { filteredQueryKeys.forEach { appendQueryParameter(it, uri.getQueryParameter(it)) } }
+                .build()
+            param.args[1] = newUri
+            param.args[2] = newUri
+        }
+    }
     private fun tryPatch(label: String, block: () -> Unit) {
         try {
             block()
@@ -657,7 +866,7 @@ internal class CoreFixes : CorePlugin(Manifest("CoreFixes")) {
     }
 }
 
-private class AndroidClock: KronosClock {
+private class AndroidClock : KronosClock {
     override fun a(): Long = System.currentTimeMillis()
 
     override fun b(): Long = SystemClock.elapsedRealtime()
